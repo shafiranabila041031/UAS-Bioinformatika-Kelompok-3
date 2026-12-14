@@ -1,0 +1,536 @@
+---
+title: 'Laporan Proyek UAS Bioinformatika: Panel Diagnostik Adenokarsinoma Paru Berdasarkan Analisis Ekspresi Diferensial RNA-Seq dan Pemodelan Klasifikasi Menggunakan Regresi Logistik LASSO dan Support Vector Machine'
+author:
+- Kelompok 3
+- Shafira Nabila Noer Poerwanto (23031554011)
+- Chiara Dewi Chatlina (23031554170)
+- Novia Djoend Lestari (23031554220)
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: '3'
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+FOLDER_PROYEK <- "C:/Users/shafi/OneDrive/Documents/Semester 7/Bioinformatika/Kel 3 Project UAS"
+if (!dir.exists(FOLDER_PROYEK)) dir.create(FOLDER_PROYEK, recursive = TRUE)
+knitr::opts_knit$set(root.dir = FOLDER_PROYEK)
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+setwd(FOLDER_PROYEK)
+```
+
+# Pendahuluan dan Keterkaitan SDGs
+
+Kanker paru adalah salah satu penyebab kematian akibat kanker yang utama, dan adenokarsinoma merupakan subtipe yang paling sering ditemukan. Merokok adalah faktor risiko utamanya, tetapi sebagian pasien adenokarsinoma tidak pernah merokok. Perbedaan riwayat merokok kemungkinan tercermin pada profil ekspresi gen tumor, sehingga tumor pasien perokok dan nonperokok dapat dibandingkan pada tingkat transkriptom.
+
+Proyek ini mengikuti topik Kelompok 3, yaitu analisis ekspresi gen adenokarsinoma paru (salah satu jenis kanker paru) berdasarkan status merokok. Penelitian ini memiliki dua tujuan. Pertama, mengidentifikasi gen yang memiliki perbedaan ekspresi secara signifikan antara pasien adenokarsinoma paru yang merokok dan tidak pernah merokok. Kedua, menentukan jumlah gen minimal yang dapat digunakan untuk mengklasifikasikan status merokok melalui model pembelajaran mesin.
+
+Proyek ini berkaitan dengan SDG 3 (Kehidupan Sehat dan Sejahtera) karena identifikasi penanda molekuler yang berkaitan dengan status merokok dapat mendukung penelitian lanjutan mengenai kanker paru. Proyek ini juga berkaitan dengan SDG 9 (Industri, Inovasi, dan Infrastruktur) karena kami mengembangkan aplikasi R Shiny sebagai sarana eksplorasi dan visualisasi hasil analisis bioinformatika.
+
+# Sumber Dataset dan Metodologi
+
+## Persiapan lingkungan
+
+**Tujuan.** Menetapkan parameter analisis, menyiapkan folder keluaran, dan memuat paket R agar hasil setiap tahap mudah ditelusuri.
+
+```{r pengaturan}
+set.seed(2026)
+BATAS_PADJ       <- 0.05
+BATAS_LFC        <- 1
+JUMLAH_GEN_FITUR <- 200
+PROPORSI_LATIH   <- 0.7
+KOLOM_ROKOK      <- NULL   
+FILE_MENTAH      <- "data_mentah/luad_rse_raw.rds"
+dir.create("data_mentah", showWarnings = FALSE)
+dir.create("gambar",      showWarnings = FALSE)
+```
+
+```{r paket}
+paket_bioc <- c("recount3", "DESeq2", "SummarizedExperiment")
+paket_cran <- c("glmnet", "pROC", "e1071", "ggplot2", "pheatmap")
+
+if (!requireNamespace("BiocManager", quietly = TRUE)) install.packages("BiocManager")
+baru_bioc <- paket_bioc[!vapply(paket_bioc, requireNamespace, logical(1), quietly = TRUE)]
+if (length(baru_bioc) > 0) BiocManager::install(baru_bioc, ask = FALSE, update = FALSE)
+baru_cran <- paket_cran[!vapply(paket_cran, requireNamespace, logical(1), quietly = TRUE)]
+if (length(baru_cran) > 0) install.packages(baru_cran)
+
+suppressPackageStartupMessages({
+  library(recount3); library(SummarizedExperiment); library(DESeq2)
+  library(glmnet); library(pROC); library(e1071); library(ggplot2); library(pheatmap)
+})
+```
+
+**Penjelasan kode.** `set.seed(2026)` mengunci bilangan acak sehingga pembagian data latih dan uji dapat diulang dengan hasil yang sama. Lima parameter di awal mengumpulkan semua ambang analisis di satu tempat: ambang signifikansi padj 0,05, ambang |log2 fold change| sebesar 1 (setara perbedaan dua kali lipat), 200 gen kandidat untuk model, dan proporsi data latih 70%. Paket `recount3` mengambil data, `DESeq2` memodelkan data cacah, `glmnet` membangun regresi logistik dengan penalti LASSO, `e1071` menyediakan SVM, `pROC` menghitung kurva ROC, serta `ggplot2` dan `pheatmap` membuat gambar. Kode pemasangan hanya memasang paket yang belum ada.
+
+**Hasil aktual.** Seluruh paket termuat tanpa galat. Folder `data_mentah/` dan `gambar/` dibuat di folder proyek.
+
+**Interpretasi.** Pemisahan parameter dan folder memudahkan pencocokan setiap berkas hasil dengan pengaturan yang menghasilkannya.
+
+## Pengambilan data TCGA-LUAD
+
+**Tujuan.** Mengunduh data ekspresi gen adenokarsinoma paru dari proyek TCGA-LUAD melalui recount3 dan menyimpannya agar tidak perlu diunduh ulang.
+
+```{r unduh}
+if (file.exists(FILE_MENTAH)) {
+  rse <- readRDS(FILE_MENTAH)
+} else {
+  options(recount3_url = "https://recount-opendata.s3.amazonaws.com/recount3/release")
+  proj <- subset(available_projects(), project == "LUAD" & file_source == "tcga")
+  stopifnot("Proyek LUAD TCGA tidak ditemukan" = nrow(proj) == 1)
+  rse <- create_rse(proj)
+  assay(rse, "counts") <- compute_read_counts(rse)
+  saveRDS(rse, FILE_MENTAH)
+}
+cat("Sampel awal:", ncol(rse), "| Gen:", nrow(rse), "\n")
+```
+
+**Penjelasan kode.** Jika berkas `luad_rse_raw.rds` sudah ada, kode langsung membacanya. Jika belum, alamat server recount3 dialihkan ke mirror AWS karena server bawaan tidak dapat dijangkau dari jaringan yang kami gunakan. Fungsi `create_rse()` mengunduh objek RangedSummarizedExperiment, dan `compute_read_counts()` mengubah hitungan menjadi jumlah baca per gen (*raw counts*), yaitu bentuk data yang dibutuhkan DESeq2.
+
+**Hasil aktual.** Objek data berhasil dimuat dan disimpan ke `data_mentah/luad_rse_raw.rds`. Jumlah sampel awal dan jumlah gen tercetak pada keluaran chunk.
+
+**Interpretasi.** Data mentah berupa hitungan baca, sehingga cocok untuk model Binomial Negatif. Nomor aksesi proyek adalah TCGA-LUAD (Genomic Data Commons) dan tanggal akses data adalah 4 Desember 2026.
+
+## Penentuan kelompok perokok dan nonperokok
+
+**Tujuan.** Menetapkan label perokok dan nonperokok dari data klinis, lalu memilih tumor primer dengan satu sampel per pasien.
+
+```{r fungsi-rokok}
+meta <- as.data.frame(colData(rse))
+
+klasifikasi_rokok <- function(x) {
+  x   <- tolower(trimws(as.character(x)))
+  out <- rep(NA_character_, length(x))
+  out[grepl("lifelong non|never|non-smoker|nonsmoker", x) | x == "1"] <- "nonperokok"
+  out[(grepl("current smoker", x) & !grepl("reform", x)) | x == "2"]  <- "perokok"
+  out
+}
+```
+
+```{r cari-kolom}
+kol_barcode <- names(meta)[vapply(meta,
+  function(v) is.character(v) && any(grepl("^TCGA-", v)), logical(1))]
+barcode <- meta[[kol_barcode[1]]]
+pasien  <- substr(barcode, 1, 12)
+
+kandidat <- grep("smok|tobacco", names(meta), value = TRUE, ignore.case = TRUE)
+skor <- vapply(kandidat, function(k) sum(!is.na(klasifikasi_rokok(meta[[k]]))), integer(1))
+print(skor)
+if (is.null(KOLOM_ROKOK)) KOLOM_ROKOK <- names(which.max(skor))
+print(table(meta[[KOLOM_ROKOK]], useNA = "ifany"))
+rokok <- klasifikasi_rokok(meta[[KOLOM_ROKOK]])
+```
+
+```{r tumor-primer}
+kol_tipe <- grep("sample_type$", names(meta), value = TRUE, ignore.case = TRUE)
+if (length(kol_tipe) > 0) {
+  tumor_primer <- grepl("primary", tolower(as.character(meta[[kol_tipe[1]]])))
+} else {
+  tumor_primer <- substr(barcode, 14, 15) == "01"
+}
+tumor_primer[is.na(tumor_primer)] <- FALSE
+
+ok <- which(!is.na(rokok) & tumor_primer)
+ok <- ok[!duplicated(pasien[ok])]
+```
+
+```{r info-sampel}
+kol_kelamin <- NULL
+for (k in grep("gender|sex", names(meta), value = TRUE, ignore.case = TRUE)) {
+  v <- tolower(as.character(meta[[k]]))
+  if (any(v %in% c("male", "female"))) { kol_kelamin <- k; break }
+}
+if (!is.null(kol_kelamin)) {
+  v  <- tolower(as.character(meta[[kol_kelamin]]))
+  ok <- ok[v[ok] %in% c("male", "female")]
+}
+
+info <- data.frame(
+  kelompok  = factor(rokok[ok], levels = c("nonperokok", "perokok")),
+  row.names = colnames(rse)[ok])
+if (!is.null(kol_kelamin)) info$kelamin <- factor(tolower(as.character(meta[[kol_kelamin]]))[ok])
+
+print(table(info$kelompok))
+if (!is.null(kol_kelamin)) print(table(info$kelompok, info$kelamin))
+if (min(table(info$kelompok)) < 5) stop("Salah satu kelompok kurang dari 5 sampel.")
+```
+
+**Penjelasan kode.** Fungsi `klasifikasi_rokok()` menerjemahkan riwayat merokok pada data klinis: kode 1 (*lifelong non-smoker*) menjadi nonperokok, kode 2 (*current smoker*) menjadi perokok, dan kategori lain termasuk mantan perokok menjadi `NA` sehingga dikeluarkan agar perbandingan lebih bersih. Kolom riwayat merokok dideteksi otomatis dengan memilih kolom yang menghasilkan label valid terbanyak. Selanjutnya hanya tumor primer yang dipertahankan, dan `!duplicated(pasien)` menjamin satu sampel per pasien sehingga tidak ada pasien yang terhitung dua kali. Jenis kelamin disiapkan sebagai kovariat.
+
+**Hasil aktual.** Kolom yang terpilih adalah `tcga.xml_tobacco_smoking_history`. Setelah penyaringan diperoleh 195 pasien, terdiri atas 75 nonperokok dan 120 perokok.
+
+**Interpretasi.** Kelompok nonperokok lebih kecil daripada kelompok perokok (rasio sekitar 1 : 1,6). Ketidakseimbangan ini diperhitungkan pada tahap pemodelan melalui bobot kelas dan metrik yang seimbang. Pengeluaran mantan perokok mempertegas kontras antar kelompok, tetapi mengurangi jumlah sampel.
+
+## Analisis ekspresi diferensial dengan DESeq2
+
+**Tujuan.** Mengidentifikasi gen yang ekspresinya berbeda signifikan antara tumor perokok dan nonperokok.
+
+```{r deseq}
+mat_mentah <- round(as.matrix(assay(rse, "counts")[, ok, drop = FALSE]))
+storage.mode(mat_mentah) <- "integer"
+
+pakai_kelamin <- !is.null(kol_kelamin) && nlevels(droplevels(info$kelamin)) == 2
+rumus <- if (pakai_kelamin) ~ kelamin + kelompok else ~ kelompok
+
+dds   <- DESeqDataSetFromMatrix(countData = mat_mentah, colData = info, design = rumus)
+n_min <- min(table(info$kelompok))
+dds   <- dds[rowSums(counts(dds) >= 10) >= n_min, ]
+dds   <- DESeq(dds)
+res   <- results(dds, contrast = c("kelompok", "perokok", "nonperokok"), alpha = BATAS_PADJ)
+summary(res)
+
+nama_gen <- rowData(rse)$gene_name
+if (is.null(nama_gen)) nama_gen <- sub("\\..*$", "", rownames(rse))
+nama_gen <- as.character(nama_gen)
+nama_gen[is.na(nama_gen) | nama_gen == ""] <- rownames(rse)[is.na(nama_gen) | nama_gen == ""]
+names(nama_gen) <- rownames(rse)
+
+tab <- as.data.frame(res)
+tab$gene_id <- rownames(tab)
+tab$gene    <- unname(nama_gen[tab$gene_id])
+tab <- tab[, c("gene_id","gene","baseMean","log2FoldChange","lfcSE","stat","pvalue","padj")]
+tab <- tab[order(tab$padj), ]
+rownames(tab) <- NULL
+head(tab, 10)
+```
+
+**Penjelasan kode.** Data cacah dibulatkan menjadi bilangan bulat sebagaimana disyaratkan DESeq2. Rancangan model `~ kelamin + kelompok` mengestimasi efek status merokok setelah memperhitungkan jenis kelamin. Gen dengan baca sangat rendah dibuang (minimal 10 baca pada sedikitnya sejumlah sampel kelompok terkecil). `DESeq()` menyesuaikan model Binomial Negatif dan menguji koefisien dengan uji Wald, sedangkan nilai p dikoreksi dengan Benjamini-Hochberg (FDR) menjadi padj. Kontras `perokok` terhadap `nonperokok` membuat log2 fold change positif berarti ekspresi lebih tinggi pada perokok.
+
+**Hasil aktual.** Sebanyak 25.713 gen diuji. Dari jumlah itu, 5.526 gen memiliki padj kurang dari 0,05. Dengan tambahan syarat |log2FC| minimal 1, terdapat 654 gen, yaitu 385 gen naik dan 269 gen turun pada perokok. Gen dengan padj terkecil antara lain LINC00942 (log2FC +4,33), UGT2B15 (-3,96), dan GPR15 (+2,63).
+
+**Interpretasi.** Jumlah gen signifikan yang besar menunjukkan bahwa riwayat merokok berkaitan dengan perubahan ekspresi yang luas pada tumor. Syarat ukuran efek (dua kali lipat) mempersempit daftar ke gen dengan perbedaan yang lebih bermakna secara biologis. Hasil ini bersifat asosiasi, bukan bukti sebab-akibat.
+
+# Analisis Visual dan Interpretasi Biologis
+
+**Tujuan.** Menghasilkan dan menafsirkan tiga visualisasi wajib: PCA, volcano plot, dan clustered heatmap.
+
+## Plot PCA
+
+```{r pca}
+vsd     <- vst(dds, blind = FALSE)
+mat_vst <- assay(vsd)
+
+var_gen <- apply(mat_vst, 1, var)
+gen_var <- names(sort(var_gen, decreasing = TRUE))[1:min(500, length(var_gen))]
+pca     <- prcomp(t(mat_vst[gen_var, ]), scale. = FALSE)
+var_exp <- round(100 * pca$sdev^2 / sum(pca$sdev^2), 1)
+pca_df  <- data.frame(sampel = rownames(info), kelompok = info$kelompok,
+                      PC1 = pca$x[, 1], PC2 = pca$x[, 2])
+g_pca <- ggplot(pca_df, aes(PC1, PC2, color = kelompok)) +
+  geom_point(size = 2.2, alpha = 0.8) +
+  labs(title = "PCA: perokok vs nonperokok",
+       x = paste0("PC1 (", var_exp[1], "%)"), y = paste0("PC2 (", var_exp[2], "%)")) +
+  theme_minimal(base_size = 13)
+ggsave("gambar/01_pca.png", g_pca, width = 7, height = 5, dpi = 300)
+print(g_pca)
+```
+
+**Penjelasan kode.** Transformasi `vst` menstabilkan varians data cacah sehingga cocok untuk PCA dan heatmap. PCA dihitung dari 500 gen dengan varians terbesar. Setiap titik pada gambar mewakili satu pasien.
+
+**Hasil aktual.** PC1 menjelaskan 11,9% dan PC2 9,3% keragaman. Pasien nonperokok cenderung berada di sisi kanan sumbu PC1 dan pasien perokok di sisi kiri, tetapi kedua kelompok masih saling bertumpang tindih.
+
+**Interpretasi.** Terdapat kecenderungan pemisahan menurut status merokok, namun perbedaannya halus dan tidak memisahkan kedua kelompok secara tegas. Hal ini wajar karena kedua kelompok sama-sama tumor adenokarsinoma, sehingga sebagian besar keragaman data berasal dari faktor lain. Dua komponen pertama hanya menjelaskan sekitar 21% keragaman, sehingga pemisahan penuh tidak dapat diharapkan pada dua dimensi.
+
+## Volcano plot
+
+```{r volcano}
+vol <- tab[!is.na(tab$padj), ]
+vol$arah <- "Tidak signifikan"
+vol$arah[vol$padj < BATAS_PADJ & vol$log2FoldChange >=  BATAS_LFC] <- "Naik di perokok"
+vol$arah[vol$padj < BATAS_PADJ & vol$log2FoldChange <= -BATAS_LFC] <- "Turun di perokok"
+vol$mlogp <- -log10(pmax(vol$padj, 1e-300))
+g_vol <- ggplot(vol, aes(log2FoldChange, mlogp, color = arah)) +
+  geom_point(alpha = 0.6, size = 1.2) +
+  scale_color_manual(values = c("Naik di perokok" = "#d62728",
+                                "Turun di perokok" = "#1f77b4",
+                                "Tidak signifikan" = "grey70")) +
+  geom_vline(xintercept = c(-BATAS_LFC, BATAS_LFC), linetype = "dashed") +
+  geom_hline(yintercept = -log10(BATAS_PADJ), linetype = "dashed") +
+  labs(title = "Volcano plot", x = "log2 Fold Change", y = "-log10(padj)") +
+  theme_minimal(base_size = 13)
+ggsave("gambar/02_volcano.png", g_vol, width = 7, height = 5.5, dpi = 300)
+print(g_vol)
+```
+
+**Penjelasan kode.** Setiap titik mewakili satu gen. Sumbu x menunjukkan besar perbedaan (log2 fold change) dan sumbu y menunjukkan kekuatan bukti statistik (-log10 padj). Garis putus-putus menandai ambang |log2FC| = 1 dan padj = 0,05. Gen yang melewati kedua ambang diberi warna sesuai arah perubahannya.
+
+**Hasil aktual.** Terdapat 385 gen berwarna merah (naik pada perokok) dan 269 gen berwarna biru (turun pada perokok). Gen dengan bukti terkuat terletak di sudut atas kiri dan kanan grafik, dengan nilai -log10 padj mencapai sekitar 20 hingga 25.
+
+**Interpretasi.** Bentuk "V" yang jelas menunjukkan bahwa banyak gen berbeda secara konsisten antara kedua kelompok. Jumlah gen naik lebih banyak daripada gen turun, tetapi kedua arah sama-sama terwakili. Gen pada sudut atas adalah kandidat paling kuat untuk penelitian lanjutan karena perbedaannya besar sekaligus meyakinkan secara statistik.
+
+## Clustered heatmap
+
+```{r heatmap, fig.align='center', out.width='65%'}
+sig    <- tab[!is.na(tab$padj) & tab$padj < BATAS_PADJ & abs(tab$log2FoldChange) >= BATAS_LFC, ]
+gen_hm <- head(if (nrow(sig) >= 2) sig$gene_id else tab$gene_id[!is.na(tab$padj)], 50)
+anot   <- data.frame(kelompok = info$kelompok, row.names = rownames(info))
+pheatmap(mat_vst[gen_hm, ], scale = "row",
+         labels_row = make.unique(unname(nama_gen[gen_hm])),
+         annotation_col = anot, show_colnames = FALSE, fontsize_row = 7,
+         clustering_method = "ward.D2",
+         filename = "gambar/03_heatmap.png", width = 8, height = 9)
+
+gen_top500 <- head(tab$gene_id[!is.na(tab$padj)], 500)
+knitr::include_graphics("gambar/03_heatmap.png")
+```
+
+**Penjelasan kode.** Heatmap menampilkan 50 gen paling signifikan yang lolos kedua ambang. Opsi `scale = "row"` menyamakan skala setiap gen sehingga warna menunjukkan ekspresi relatif. Pasien dan gen dikelompokkan dengan metode Ward (`ward.D2`). Gambar disimpan ke berkas dan ditampilkan kembali dengan `include_graphics()`.
+
+**Hasil aktual.** Pengelompokan pasien membentuk satu klaster di sisi kiri yang hampir seluruhnya nonperokok dan satu klaster besar di sisi kanan yang didominasi perokok. Sejumlah pasien dari kelompok berlawanan tetap berada di klaster yang bukan klaster dominannya. Gen-gen yang muncul antara lain HP, HPR, UGT2B15, CEACAM8, H19, dan MYCN.
+
+**Interpretasi.** Gen-gen teratas mampu memisahkan sebagian besar pasien menurut status merokok, sehingga mendukung adanya tanda ekspresi yang berkaitan dengan merokok. Pemisahan yang tidak sempurna sejalan dengan hasil PCA. Warna heatmap tampak pucat karena sebagian kecil sampel memiliki nilai ekstrem yang melebarkan skala warna. Interpretasi fungsi biologis masing-masing gen memerlukan penelusuran literatur lebih lanjut.
+
+# Ekstensi Pembelajaran Mesin: Panel Diagnostik Multigen Minimal
+
+## Pembagian data dan seleksi gen kandidat
+
+**Tujuan.** Membagi pasien menjadi data latih dan data uji, lalu memilih gen kandidat hanya dari data latih agar tidak terjadi kebocoran data (*data leakage*).
+
+```{r bagi-data}
+y   <- info$kelompok
+idx <- seq_along(y)
+latih <- sort(unlist(lapply(split(idx, y), function(i) {
+  sample(i, size = round(PROPORSI_LATIH * length(i)))
+})))
+uji <- setdiff(idx, latih)
+print(table(y[latih])); print(table(y[uji]))
+
+mat_k  <- counts(dds)
+info_l <- droplevels(info[latih, "kelompok", drop = FALSE])
+dds_l  <- DESeqDataSetFromMatrix(countData = mat_k[, latih], colData = info_l, design = ~ kelompok)
+dds_l  <- DESeq(dds_l)
+res_l  <- results(dds_l, contrast = c("kelompok", "perokok", "nonperokok"))
+res_l  <- res_l[!is.na(res_l$padj), ]
+gen_kandidat <- head(rownames(res_l)[order(res_l$padj)], JUMLAH_GEN_FITUR)
+
+mat_buta <- assay(vst(dds, blind = TRUE))
+x_latih  <- t(mat_buta[gen_kandidat, latih]); y_latih <- y[latih]
+x_uji    <- t(mat_buta[gen_kandidat, uji]);   y_uji   <- y[uji]
+```
+
+**Penjelasan kode.** Pembagian 70/30 dilakukan terpisah pada tiap kelompok (stratifikasi) sehingga proporsi perokok dan nonperokok terjaga di data latih maupun uji. DESeq2 kedua dijalankan **hanya pada data latih** untuk memilih 200 gen kandidat dengan padj terkecil. Nilai ekspresi untuk model diambil dari transformasi `vst` dengan `blind = TRUE`, yaitu transformasi yang tidak memakai informasi label kelompok.
+
+**Hasil aktual.** Data latih berisi 136 pasien dan data uji 59 pasien.
+
+**Interpretasi.** Seandainya gen dipilih dari seluruh data, model akan "melihat" data uji sebelum diuji dan menghasilkan AUC yang terlalu optimistis. Dengan seleksi hanya dari data latih, data uji berfungsi sebagai ujian yang sebenarnya.
+
+## Regresi logistik LASSO
+
+**Tujuan.** Memilih panel gen sekecil mungkin yang masih mampu memprediksi status merokok.
+
+```{r lasso}
+bobot_kelas <- c(nonperokok = 1 / mean(y_latih == "nonperokok"),
+                 perokok    = 1 / mean(y_latih == "perokok"))
+bobot_kelas  <- bobot_kelas / mean(bobot_kelas)
+bobot_sampel <- unname(bobot_kelas[as.character(y_latih)])
+
+cv <- cv.glmnet(x_latih, y_latih, family = "binomial", alpha = 1,
+                weights = bobot_sampel, type.measure = "auc", nfolds = 5)
+
+ambil_panel <- function(s) {
+  k <- as.matrix(coef(cv, s = s))
+  list(koef = k, gen = setdiff(rownames(k)[k[, 1] != 0], "(Intercept)"))
+}
+s_pilih <- "lambda.1se"
+pn <- ambil_panel(s_pilih)
+if (length(pn$gen) < 2) { s_pilih <- "lambda.min"; pn <- ambil_panel(s_pilih) }
+gen_panel <- pn$gen
+koef      <- pn$koef
+print(unname(nama_gen[gen_panel]))
+
+p_latih <- as.numeric(predict(cv, newx = x_latih, s = s_pilih, type = "response"))
+p_uji   <- as.numeric(predict(cv, newx = x_uji,   s = s_pilih, type = "response"))
+```
+
+**Penjelasan kode.** LASSO (`alpha = 1`) menambahkan penalti yang memaksa koefisien gen yang tidak informatif menjadi nol, sehingga gen yang tersisa membentuk panel. Bobot kelas memberi bobot lebih besar pada nonperokok agar model tidak condong memprediksi kelas mayoritas. Kekuatan penalti dipilih dengan validasi silang lima lipatan berdasarkan AUC, dan `lambda.1se` dipilih karena menghasilkan model paling sederhana yang kinerjanya masih mendekati yang terbaik.
+
+**Hasil aktual.** Panel akhir terdiri atas empat gen: GPR15, SMCO3, GCNT4, dan ATP10B.
+
+**Interpretasi.** Empat gen sudah cukup untuk membentuk model prediktif, sehingga panel yang diminta topik ini (multigen minimal) dapat dipenuhi. Rincian koefisien disajikan pada Bagian 4.5.
+
+## SVM sebagai pembanding
+
+**Tujuan.** Menguji apakah metode klasifikasi lain memberikan hasil yang sejalan pada panel gen yang sama.
+
+```{r svm}
+svm_fit <- svm(x_latih[, gen_panel, drop = FALSE], y_latih, kernel = "linear",
+               probability = TRUE, scale = TRUE, class.weights = bobot_kelas)
+ambil_prob_svm <- function(x) {
+  pr <- predict(svm_fit, x[, gen_panel, drop = FALSE], probability = TRUE)
+  attr(pr, "probabilities")[, "perokok"]
+}
+ps_latih <- ambil_prob_svm(x_latih)
+ps_uji   <- ambil_prob_svm(x_uji)
+```
+
+**Penjelasan kode.** SVM dengan kernel linear dilatih pada empat gen panel dan memakai bobot kelas yang sama. Opsi `probability = TRUE` menghasilkan peluang kelas sehingga kurva ROC dapat dibuat.
+
+**Hasil aktual.** Model SVM berhasil dilatih dan menghasilkan peluang prediksi untuk data latih dan uji.
+
+**Interpretasi.** Perbandingan dengan LASSO pada bagian berikut menunjukkan apakah panel gen bergantung pada satu jenis model saja.
+
+## Evaluasi model pada data uji
+
+**Tujuan.** Mengukur kinerja kedua model pada 59 pasien yang tidak dipakai untuk memilih gen maupun melatih model.
+
+```{r evaluasi}
+buat_roc <- function(y_benar, p) {
+  roc(y_benar, p, levels = c("nonperokok", "perokok"), direction = "<", quiet = TRUE)
+}
+cari_ambang <- function(y_benar, p) {
+  r <- buat_roc(y_benar, p)
+  unlist(coords(r, "best", best.method = "youden", ret = "threshold"))[1]
+}
+hitung_metrik <- function(y_benar, p, ambang) {
+  pred <- ifelse(p >= ambang, "perokok", "nonperokok")
+  tp <- sum(pred == "perokok"    & y_benar == "perokok")
+  tn <- sum(pred == "nonperokok" & y_benar == "nonperokok")
+  fp <- sum(pred == "perokok"    & y_benar == "nonperokok")
+  fn <- sum(pred == "nonperokok" & y_benar == "perokok")
+  sens <- tp / (tp + fn); spes <- tn / (tn + fp)
+  c(sensitivity = sens, specificity = spes, balanced_accuracy = (sens + spes) / 2)
+}
+
+roc_lasso <- buat_roc(y_uji, p_uji)
+roc_svm   <- buat_roc(y_uji, ps_uji)
+amb_lasso <- cari_ambang(y_latih, p_latih)
+amb_svm   <- cari_ambang(y_latih, ps_latih)
+
+metrik <- rbind(
+  data.frame(model = "LASSO-Logistik", AUC = as.numeric(auc(roc_lasso)),
+             t(hitung_metrik(y_uji, p_uji,  amb_lasso))),
+  data.frame(model = "SVM (linear)",   AUC = as.numeric(auc(roc_svm)),
+             t(hitung_metrik(y_uji, ps_uji, amb_svm))))
+metrik[, -1] <- round(metrik[, -1], 3)
+print(metrik)
+
+roc_df <- rbind(
+  data.frame(model = sprintf("LASSO-Logistik (AUC %.2f)", auc(roc_lasso)),
+             spesifisitas = roc_lasso$specificities, sensitivitas = roc_lasso$sensitivities),
+  data.frame(model = sprintf("SVM linear (AUC %.2f)", auc(roc_svm)),
+             spesifisitas = roc_svm$specificities, sensitivitas = roc_svm$sensitivities))
+
+g_roc <- ggplot(roc_df, aes(1 - spesifisitas, sensitivitas, color = model)) +
+  geom_line(linewidth = 1) + geom_abline(linetype = "dashed") +
+  labs(title = "Kurva ROC (data uji)", x = "1 - Specificity", y = "Sensitivity", color = NULL) +
+  theme_minimal(base_size = 13)
+ggsave("gambar/04_roc.png", g_roc, width = 7, height = 5, dpi = 300)
+print(g_roc)
+```
+
+**Penjelasan kode.** Kurva ROC dan AUC dihitung dari peluang prediksi pada data uji. Ambang keputusan ditentukan dengan indeks Youden pada **data latih**, lalu diterapkan ke data uji agar penilaian tidak memihak. Dari tebakan benar dan salah dihitung sensitivity (proporsi perokok yang terdeteksi), specificity (proporsi nonperokok yang terdeteksi), dan balanced accuracy (rata-rata keduanya).
+
+**Hasil aktual.**
+
+| Model | AUC | Sensitivity | Specificity | Balanced accuracy |
+|---|---|---|---|---|
+| LASSO-Logistik | 0,862 | 0,750 | 0,913 | 0,832 |
+| SVM linear | 0,851 | 0,806 | 0,739 | 0,772 |
+
+**Interpretasi.** Nilai AUC sekitar 0,86 menunjukkan kemampuan diskriminasi yang baik (0,5 setara tebakan acak, 1 sempurna). Kedua model memberi AUC yang hampir sama, sehingga panel gen tidak bergantung pada satu jenis model. Perbedaannya ada pada titik operasi: LASSO lebih baik mengenali nonperokok, sedangkan SVM sedikit lebih baik mengenali perokok. Karena data uji hanya 59 pasien dan satu kali pembagian acak, angka ini memiliki ketidakpastian yang cukup besar.
+
+## Ukuran panel minimal dan rincian gen panel
+
+**Tujuan.** Menilai seberapa kecil panel dapat dibuat tanpa menurunkan kinerja, dan merinci kontribusi tiap gen.
+
+```{r auc-vs-k}
+koef_min <- as.matrix(coef(cv, s = "lambda.min"))
+gen_min  <- setdiff(rownames(koef_min)[koef_min[, 1] != 0], "(Intercept)")
+urut_gen <- gen_min[order(abs(koef_min[gen_min, 1]), decreasing = TRUE)]
+ks <- c(2, 3, 5, 8, 10, 15, 20, 30)
+ks <- ks[ks <= length(urut_gen)]
+
+auc_k <- vapply(ks, function(k) {
+  g  <- urut_gen[1:k]
+  dl <- as.data.frame(x_latih[, g, drop = FALSE]); names(dl) <- paste0("g", seq_len(k)); dl$y <- y_latih
+  du <- as.data.frame(x_uji[,   g, drop = FALSE]); names(du) <- paste0("g", seq_len(k))
+  fit <- suppressWarnings(glm(y ~ ., data = dl, family = binomial))
+  p   <- suppressWarnings(predict(fit, newdata = du, type = "response"))
+  as.numeric(auc(buat_roc(y_uji, p)))
+}, numeric(1))
+auc_vs_k <- data.frame(jumlah_gen = ks, AUC = round(auc_k, 3))
+print(auc_vs_k)
+
+panel_tab <- data.frame(
+  gene_id   = gen_panel,
+  gene      = unname(nama_gen[gen_panel]),
+  koefisien = round(koef[gen_panel, 1], 4),
+  log2FC_seluruh_data = round(tab$log2FoldChange[match(gen_panel, tab$gene_id)], 3),
+  padj_seluruh_data   = signif(tab$padj[match(gen_panel, tab$gene_id)], 3))
+panel_tab <- panel_tab[order(abs(panel_tab$koefisien), decreasing = TRUE), ]
+rownames(panel_tab) <- NULL
+panel_tab
+```
+
+**Penjelasan kode.** Gen dari model `lambda.min` diurutkan berdasarkan besar koefisien. Untuk panel berukuran 2 sampai 30 gen, dilatih regresi logistik biasa pada data latih lalu diukur AUC-nya di data uji. Tabel panel merangkum koefisien model dan statistik DESeq2 seluruh data untuk setiap gen panel.
+
+**Hasil aktual.** AUC di data uji sebesar 0,849 pada 2 gen, 0,864 pada 5 gen, mencapai nilai tertinggi 0,872 pada 8 gen, lalu turun menjadi 0,820 (15 gen), 0,751 (20 gen), dan 0,797 (30 gen). Rincian gen panel:
+
+| Gen | Koefisien | log2FC (seluruh data) | padj (seluruh data) |
+|---|---|---|---|
+| GPR15 | +0,2900 | +2,631 | 3,56 × 10^-21 |
+| SMCO3 | -0,1397 | -0,805 | 7,4 × 10^-4 |
+| GCNT4 | -0,0298 | -0,821 | 1,19 × 10^-3 |
+| ATP10B | -0,0053 | -1,944 | 4,08 × 10^-9 |
+
+**Interpretasi.** Panel kecil sudah memadai: dua gen saja memberi AUC sekitar 0,85, dan penambahan gen hingga 30 tidak memperbaiki kinerja, bahkan cenderung menurunkannya karena model menyesuaikan diri berlebihan pada data latih (*overfitting*). Pola yang naik turun pada kurva ini mencerminkan ukuran data uji yang kecil, sehingga hasilnya dibaca sebagai gambaran kasar, bukan angka pasti. GPR15 memberi kontribusi terbesar dan naik pada perokok, sedangkan tiga gen lainnya turun. Koefisien ATP10B sangat kecil, sehingga kontribusinya pada model hampir dapat diabaikan meski perbedaan ekspresinya bermakna secara univariat. Literatur melaporkan bahwa ekspresi GPR15 pada sel T darah meningkat pada perokok (Andersen dkk., 2022; Bauer dkk., 2017). Temuan tersebut berasal dari sampel darah, sedangkan data kami berasal dari jaringan tumor, sehingga kesesuaiannya dilaporkan sebagai konsistensi arah, bukan sebagai pembuktian.
+
+# Arsitektur R Shiny dan Proposisi Nilai Edu-Technoecopreneurship
+
+**Tujuan.** Menyimpan seluruh hasil analisis dan merancang aplikasi web interaktif yang ringan.
+
+```{r simpan}
+hasil <- list(
+  info = list(
+    dataset      = "TCGA-LUAD (adenokarsinoma paru), diakses lewat recount3",
+    n_nonperokok = sum(info$kelompok == "nonperokok"),
+    n_perokok    = sum(info$kelompok == "perokok"),
+    kolom_rokok  = KOLOM_ROKOK, rumus = deparse(rumus),
+    batas_padj   = BATAS_PADJ, batas_lfc = BATAS_LFC,
+    n_latih = length(latih), n_uji = length(uji),
+    tanggal_proses = as.character(Sys.Date())),
+  deseq   = tab,
+  pca     = list(df = pca_df, varians = var_exp),
+  heatmap = list(mat = mat_vst[gen_top500, , drop = FALSE],
+                 anotasi = anot, nama = nama_gen[gen_top500]),
+  model   = list(panel = panel_tab, roc = roc_df, metrik = metrik,
+                 auc_vs_k = auc_vs_k, lambda = s_pilih))
+saveRDS(hasil, "hasil_analisis.rds", compress = "xz")
+writeLines(capture.output(sessionInfo()), "sessionInfo.txt")
+cat("Selesai. File hasil_analisis.rds tersimpan di:", getwd(), "\n")
+```
+
+**Penjelasan kode.** Seluruh keluaran yang dibutuhkan aplikasi (tabel DESeq2, koordinat PCA, matriks heatmap, tabel panel, kurva ROC, dan metrik) dikemas dalam satu objek dan disimpan terkompresi sebagai `hasil_analisis.rds`. Komputasi berat (DESeq2 dan pelatihan model) dilakukan sekali di skrip ini, sedangkan `app.R` hanya membaca berkas hasil. Rancangan ini menghindari keterbatasan memori dan galat waktu habis pada shinyapps.io.
+
+**Hasil aktual.** Berkas `hasil_analisis.rds` terbentuk dengan lima komponen: `info`, `deseq`, `pca`, `heatmap`, dan `model`. Aplikasi memiliki tujuh tab: Beranda, PCA, Volcano plot, Heatmap, Tabel gen, Model panel, serta Metode dan batasan. Slider mengatur ambang padj, ambang |log2FC|, dan jumlah gen pada heatmap, sehingga volcano plot, heatmap, dan tabel gen diperbarui secara langsung. Halaman utama memuat nama dataset, sitasi, dan ketentuan lisensi data. Tautan aplikasi: https://kelompok3-bioinformatika.shinyapps.io/panel-adenokarsinoma-paru/. Tautan repositori: https://github.com/shafiranabila041031/UAS-Bioinformatika-Kelompok-3.git.
+**Interpretasi (nilai Edu-Technoecopreneurship).** Aplikasi ini ditujukan bagi mahasiswa dan peneliti pemula bioinformatika yang ingin menjelajahi hasil ekspresi gen pada adenokarsinoma paru tanpa menulis kode. Pengguna dapat mengubah ambang padj dan log2 fold change secara langsung dan melihat dampaknya pada volcano plot, heatmap, dan tabel gen. Nilai edukasinya adalah membantu memahami konsep signifikansi statistik dan ukuran efek secara visual. Nilai tambahnya adalah pemisahan komputasi berat dari antarmuka sehingga aplikasi tetap ringan dan dapat diakses melalui peramban.
+
+# Keterbatasan
+
+1. Seluruh sampel yang digunakan berasal dari pasien adenokarsinoma paru. Oleh karena itu, model yang dikembangkan hanya bertujuan mengklasifikasikan status merokok pasien, bukan mendeteksi keberadaan kanker paru. Hasil penelitian ini belum dapat digunakan sebagai dasar untuk menyimpulkan kemampuan model dalam mendiagnosis kanker paru.
+2. Evaluasi memakai satu kali pembagian acak dengan 59 pasien uji, sehingga AUC dan metrik lain memiliki ketidakpastian besar. Validasi silang berulang atau kohort independen akan memberi estimasi yang lebih stabil.
+3. Kelompok nonperokok (75 pasien) lebih kecil daripada perokok (120 pasien). Bobot kelas dan balanced accuracy digunakan untuk menguranginya, tetapi tidak menghilangkannya.
+4. Mantan perokok dikeluarkan, sehingga hasil tidak berlaku untuk kelompok tersebut.
+5. Perbedaan ekspresi adalah asosiasi. Faktor lain, seperti perbedaan mutasi tumor antara perokok dan nonperokok, dapat ikut berkontribusi dan tidak dikendalikan dalam analisis ini.
+6. Panel gen belum divalidasi pada dataset lain.
+
+# Simpulan
+
+Dari 195 sampel tumor primer pasien adenokarsinoma paru pada dataset TCGA-LUAD (75 nonperokok dan 120 perokok), analisis DESeq2 menemukan 5.526 gen dengan nilai padj kurang dari 0,05. Sebanyak 654 gen di antaranya memiliki perbedaan ekspresi minimal dua kali lipat, yaitu 385 gen dengan ekspresi lebih tinggi dan 269 gen dengan ekspresi lebih rendah pada kelompok perokok. Hasil PCA dan heatmap menunjukkan adanya kecenderungan pemisahan pola ekspresi gen berdasarkan status merokok, meskipun pemisahannya belum sepenuhnya jelas.
+
+Pada tahap pembelajaran mesin, panel kandidat yang terdiri atas empat gen, yaitu GPR15, SMCO3, GCNT4, dan ATP10B, menghasilkan AUC sebesar 0,862 menggunakan LASSO-Logistik dan 0,851 menggunakan SVM pada data uji. Hasil tersebut menunjukkan bahwa ekspresi gen memiliki potensi untuk digunakan dalam mengklasifikasikan status merokok pada pasien adenokarsinoma paru. Namun, hasil penelitian masih memiliki keterbatasan, terutama ukuran data uji yang relatif kecil dan belum adanya validasi eksternal. Dengan demikian, panel gen yang dihasilkan masih memerlukan pengujian lebih lanjut sebelum dapat dipertimbangkan untuk penerapan klinis.
+
+# Daftar Pustaka
+
+- Cancer Genome Atlas Research Network. (2014). Comprehensive molecular profiling of lung adenocarcinoma. *Nature*, 511, 543-550.
+- Wilks, C., dkk. (2021). recount3: summaries and queries for large-scale RNA-seq expression and splicing. *Genome Biology*, 22, 323.
+- Love, M. I., Huber, W., & Anders, S. (2014). Moderated estimation of fold change and dispersion for RNA-seq data with DESeq2. *Genome Biology*, 15, 550.
+- Andersen, A. M., Lei, M.-K., Beach, S. R. H., & Philibert, R. A. (2022). Inflammatory biomarker relationships with helper T cell GPR15 expression and cannabis and tobacco smoking. PMID 33310155. 
+- Bauer, M., dkk. (2017). Tobacco-smoking induced GPR15-expressing T cells in blood do not indicate pulmonary damage. *BMC Pulmonary Medicine*. doi:10.1186/s12890-017-0509-0. [Periksa ulang daftar penulis dan volume sebelum dipakai.]
+- Program Studi S1 Sains Data, FMIPA Universitas Negeri Surabaya. (2026). *Panduan Proyek Ujian Akhir Semester Bioinformatika*.
